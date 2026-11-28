@@ -237,6 +237,85 @@ def test_provenance_records_prices_hash():
     assert prov["prices_sha256"] == R.sha256_file(px) and prov["args"]["prices"] == px
 
 
+def test_short_excess_sign():
+    """r7 in tr:eval ist schon richtungsgerecht (Short: −raw). Überschuss Short = −raw + br (§5 Nr. 1)."""
+    td = "2026-11-02"
+    sess = R.us_sessions("2026-10-01", "2026-11-30")
+    bench = pd.Series(100.0, index=sess); bench[sess[sess.index(td) + 7]] = 102.0   # Index +2 % über 7 Bars
+    raw_stock = -5.0                                       # Aktie fällt 5 %
+    recs = [{"sym": "X01", "strat": "long_minervini", "dir": 1}, {"sym": "X02", "strat": "long_mr", "dir": 1},
+            {"sym": "X03", "strat": "short_fading", "dir": -1}]
+    ev = {"X01|long_minervini": {"r7": raw_stock}, "X02|long_mr": {"r7": 1.0},
+          "X03|short_fading": {"r7": -1 * raw_stock}}     # wie tr_layer: r = d * raw
+    p = _backup({td: ("BULL_QUIET", recs)}, {td: ev})
+    snaps, evals = R.load_backup(p, blind_from="2026-11-09")
+    dr = R.build_units(snaps, evals, TABLE, [td], 7, {"green"}, True, {R.BENCHMARK: bench}, False)
+    long_v = dr[0]["units"][0]["values"][0]; short_v = dr[0]["short_units"][0]["values"][0]
+    assert abs(long_v - (raw_stock - 2.0)) < 1e-9          # Long: raw − br = −7
+    assert abs(short_v - (-raw_stock + 2.0)) < 1e-9        # Short: −raw + br = +7
+
+
+def test_nodata_counted_on_excluded_days():
+    td1, td2 = "2026-11-10", "2026-11-11"
+    recs = [{"sym": "X01", "strat": "long_minervini", "dir": 1}, {"sym": "X02", "strat": "long_mr", "dir": 1},
+            {"sym": "X04", "strat": "long_mr", "dir": 1}]
+    ev1 = {"X01|long_minervini": {"r7": 1.0}, "X02|long_mr": {"r7": None}, "X04|long_mr": {"r7": None}}   # Tag ausgeschlossen (c)
+    ev2 = {"X01|long_minervini": {"r7": None}, "X02|long_mr": {"r7": 1.0}, "X04|long_mr": {"r7": None}}   # wieder (c)
+    ev2["X05|long_swing"] = {"r7": 2.0}
+    p = _backup({td1: ("BULL_QUIET", recs), td2: ("BULL_QUIET", recs)}, {td1: ev1, td2: ev2})
+    snaps, evals = R.load_backup(p, blind_from="2026-11-09")
+    dr = R.build_units(snaps, evals, TABLE, [td1, td2], 7, {"green"}, False, None, False)
+    dg = R.diagnostics(dr)
+    assert dg["recs_nodata_long_alle_tage"] == 4
+    assert dg["recs_nodata_long_by_strategy"] == {"long_mr": 3, "long_minervini": 1}
+    assert dg["units_without_evaluable_long_rec_by_strategy"] == {"long_mr": 1, "long_minervini": 1}
+    assert dg["recs_nodata_long_auswertbare_tage"] == 0
+
+
+def test_failed_unit_counted_on_pending_day():
+    """Review 28.11. A: noData-Einheit an einem pending-Tag wird als ausgefallene Einheit gezählt."""
+    td = "2026-11-16"
+    recs = [{"sym": "X01", "strat": "long_mr", "dir": 1}, {"sym": "X02", "strat": "long_minervini", "dir": 1},
+            {"sym": "X03", "strat": "long_swing", "dir": 1}]
+    ev = {"X01|long_mr": {"r7": None}, "X03|long_swing": {"r7": 1.0}}           # X02 noch nicht fällig
+    p = _backup({td: ("BULL_QUIET", recs)}, {td: ev})
+    snaps, evals = R.load_backup(p, blind_from="2026-11-09")
+    dr = R.build_units(snaps, evals, TABLE, [td], 7, {"green"}, False, None, False)
+    assert dr[0]["status"] == "pending"
+    dg = R.diagnostics(dr)
+    assert dg["recs_nodata_long_alle_tage"] == 1
+    assert dg["units_without_evaluable_long_rec_by_strategy"] == {"long_mr": 1}
+
+
+def test_nodata_counted_when_regime_has_no_table():
+    """Review 28.11. B: Snapshot mit Regime ohne Basistabelle — Tag ausgeschlossen, noData trotzdem gezählt."""
+    td = "2026-11-17"
+    recs = [{"sym": "X01", "strat": "long_mr", "dir": 1}, {"sym": "X02", "strat": "short_fading", "dir": -1}]
+    ev = {"X01|long_mr": {"r7": None}, "X02|short_fading": {"r7": None}}
+    p = _backup({td: ("UNBEKANNT", recs)}, {td: ev})
+    snaps, evals = R.load_backup(p, blind_from="2026-11-09")
+    dr = R.build_units(snaps, evals, TABLE, [td], 7, {"green"}, False, None, False)
+    assert dr[0]["reason"].startswith("Regime ohne Basistabelle")
+    dg = R.diagnostics(dr)
+    assert dg["recs_nodata_long_alle_tage"] == 1 and dg["recs_nodata_short_alle_tage"] == 1
+    assert dg["units_without_evaluable_long_rec_by_strategy"] == {"long_mr": 1}
+    assert dg["units_without_evaluable_short_rec_by_strategy"] == {"short_fading": 1}
+    assert dg["days_by_status"] == {"excluded": 1} and dg["long_units"] == 0      # nicht in auswertbaren Zahlen
+
+
+def test_partial_unit_not_counted_as_failed():
+    """Einheit mit noData UND ok bzw. pending gilt nicht als ausgefallen."""
+    td = "2026-11-18"
+    recs = [{"sym": "X01", "strat": "long_mr", "dir": 1}, {"sym": "X02", "strat": "long_mr", "dir": 1},
+            {"sym": "X03", "strat": "long_minervini", "dir": 1}, {"sym": "X04", "strat": "long_minervini", "dir": 1}]
+    ev = {"X01|long_mr": {"r7": None}, "X02|long_mr": {"r7": 2.0}, "X03|long_minervini": {"r7": None}}
+    p = _backup({td: ("BULL_QUIET", recs)}, {td: ev})
+    snaps, evals = R.load_backup(p, blind_from="2026-11-09")
+    dg = R.diagnostics(R.build_units(snaps, evals, TABLE, [td], 7, {"green"}, False, None, False))
+    assert dg["recs_nodata_long_alle_tage"] == 2 and dg["units_without_evaluable_long_rec_by_strategy"] == {}
+    assert dg["units_without_evaluable_short_rec_by_strategy"] == {}
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):
