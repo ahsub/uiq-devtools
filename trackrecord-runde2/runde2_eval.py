@@ -14,6 +14,9 @@ Drei Modi:
 
 Verweise in Kommentaren: „§5a Nr. x“ bezieht sich auf die Präregistrierung.
 Version 1.1.1 (26.11.2026): pending nur aus Long-Einheiten; Provenienz ergänzt; RSP-Prüfung beim Einlesen; Test Kursdatei-Hash
+Version 1.1.2 (27.11.2026): noData-Zählung über alle Tage; Short-Vorzeichen dokumentiert und getestet
+Version 1.1.3 (28.11.2026): Einheiten auch an Tagen ohne Basistabelle erfasst (nur Diagnose); ausgefallene Einheiten statusunabhängig
+Version 1.1.4 (28.11.2026): ausgefallene Einheiten getrennt nach Long und Short benannt
 """
 import argparse, ast, hashlib, json, math, platform, sys
 from datetime import date, datetime, timezone
@@ -21,7 +24,7 @@ from datetime import date, datetime, timezone
 import numpy as np
 import pandas as pd
 
-VERSION = "1.1.1"
+VERSION = "1.1.4"
 PREREG_SHA256 = "9ce6279a890938ab8ceb7627560c61c4a22a6800fe809810d05ce4d185392b37"
 SEED = 20261124
 N_DRAWS = 10_000
@@ -184,10 +187,8 @@ def build_units(snaps, evals, table, days, H, released_colors, with_returns, pri
         s = snaps.get(td)
         if s is None:
             rec.update(status="excluded", reason="(a) kein Snapshot"); out.append(rec); continue
-        gates = table.get(s["regime"])
-        if gates is None:
-            rec.update(status="excluded", reason=f"Regime ohne Basistabelle ({s['regime']})"); out.append(rec); continue
-        ev = evals.get(td, {})
+        gates = table.get(s["regime"])            # None: Regime ohne Basistabelle → Tag ausgeschlossen (s. u.),
+        ev = evals.get(td, {})                     # Einheiten werden trotzdem für die Diagnose erfasst (§6)
         by = {}
         for r in s["recs"]:
             gk = STRAT_TO_GATE.get(r["strat"])
@@ -197,7 +198,7 @@ def build_units(snaps, evals, table, days, H, released_colors, with_returns, pri
         pending = False; bench_missing = False
         for (strat, d), syms in sorted(by.items()):
             gk = STRAT_TO_GATE[strat]
-            color = gates.get(gk)
+            color = gates.get(gk) if gates is not None else None
             u = {"strat": strat, "gate": gk, "color": color, "dir": d,
                  "released": color in released_colors, "n_recs": len(syms),
                  "values": [], "betas": [], "n_ok": 0, "n_nodata": 0, "n_pending": 0}
@@ -205,7 +206,7 @@ def build_units(snaps, evals, table, days, H, released_colors, with_returns, pri
                 e = ev.get(f"{sym}|{strat}", {"st7": "pending", "st30": "pending"})
                 st = e[f"st{H}"]
                 u[f"n_{'ok' if st == 'ok' else st}"] += 1
-                if st == "ok" and with_returns:
+                if st == "ok" and with_returns and gates is not None:
                     br = bench_return(bench, td, H) if bench is not None else None
                     if br is None:
                         # Benchmark-Kurs fehlt: kein noData des Titels, sondern Datenfehler der Kursdatei.
@@ -213,8 +214,11 @@ def build_units(snaps, evals, table, days, H, released_colors, with_returns, pri
                             raise SystemExit(f"Abbruch: Benchmark-Rendite h{H} für {td} fehlt in der Kursdatei")
                         bench_missing = True
                         continue
-                    u["values"].append(e[f"r{H}"] - d * br)              # §5a Nr. 1, richtungsgerecht
-                if beta_needed and d == 1 and prices:
+                    # §5a Nr. 1: r{H} aus tr:eval ist BEREITS richtungsgerecht (tr_layer._eval_horizon:
+                    # r = d * raw * 100). Daher Überschuss = d*raw − d*br = r{H} − d*br.
+                    # Long: raw − br; Short: −raw + br (wie §5 Nr. 1 verlangt). Test: test_short_excess_sign.
+                    u["values"].append(e[f"r{H}"] - d * br)
+                if beta_needed and d == 1 and prices and gates is not None:
                     b = beta_for(prices.get(sym), bench, td)
                     if b is not None:
                         u["betas"].append(b)
@@ -222,6 +226,8 @@ def build_units(snaps, evals, table, days, H, released_colors, with_returns, pri
                 pending |= u["n_pending"] > 0          # nur Long bestimmt die Auswertbarkeit (Primärtest nur Long)
             (rec["units"] if d == 1 else rec["short_units"]).append(u)
         L = rec["units"]
+        if gates is None:
+            rec.update(status="excluded", reason=f"Regime ohne Basistabelle ({s['regime']})"); out.append(rec); continue
         if not L:
             rec.update(status="excluded", reason="keine Long-Einheit"); out.append(rec); continue
         nrel = sum(u["released"] for u in L)
@@ -391,7 +397,18 @@ def diagnostics(day_recs):
             "mix_A": mix(units), "mix_B": mix(rel),
             "short_units": sum(len(r["short_units"]) for r in ev),
             "short_released": sum(u["released"] for r in ev for u in r["short_units"]),
-            "recs_nodata_long": sum(u["n_nodata"] for u in units)}
+            "recs_nodata_long_auswertbare_tage": sum(u["n_nodata"] for u in units),
+            # §6: noData-Ausschlüsse gezählt und ausgewiesen — über ALLE Tage mit Snapshot, unabhängig vom Status
+            "recs_nodata_long_alle_tage": sum(u["n_nodata"] for r in day_recs for u in r["units"]),
+            "recs_nodata_long_by_strategy": dict(Counter(u["strat"] for r in day_recs for u in r["units"] for _ in range(u["n_nodata"]))),
+            # Einheit vollständig ohne bewertbare Empfehlung: nur noData, kein ok, kein pending — unabhängig vom Tagesstatus
+            "units_without_evaluable_long_rec_by_strategy": dict(Counter(
+                u["strat"] for r in day_recs for u in r["units"]
+                if u["n_nodata"] > 0 and u["n_ok"] == 0 and u["n_pending"] == 0)),
+            "units_without_evaluable_short_rec_by_strategy": dict(Counter(
+                u["strat"] for r in day_recs for u in r["short_units"]
+                if u["n_nodata"] > 0 and u["n_ok"] == 0 and u["n_pending"] == 0)),
+            "recs_nodata_short_alle_tage": sum(u["n_nodata"] for r in day_recs for u in r["short_units"])}
 
 
 def short_descriptive(day_recs):

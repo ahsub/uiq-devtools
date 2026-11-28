@@ -1,4 +1,4 @@
-# Track-Record-Runde 2 — Auswertungsskript (Version 1.1.1, 26.11.2026)
+# Track-Record-Runde 2 — Auswertungsskript (Version 1.1.4, 28.11.2026)
 
 Setzt die Präregistrierung `regime-test/docs/preregistration/PRAEREG-TR-RUNDE2-GATES-2026-11-24.md` um
 (Fassung 8, Commit `d9c382d`, SHA-256 `9ce6279a890938ab…`). Laut §5a Nr. 11 wird dieses Skript **vor** der
@@ -8,7 +8,7 @@ ersten Auswertung von Signalen ab dem 09.11.2026 committet und gegen §5a geprü
 |---|---|
 | `runde2_eval.py` | Auswertung (Modi `blind`, `exploratory`, `confirmatory`) |
 | `fetch_prices.py` | eingefrorene Kursdatei nach §5a Nr. 10 erzeugen (yfinance, `auto_adjust=True`) |
-| `test_runde2.py` | Tests mit synthetischen Daten (19 Fälle, darunter Abbruchbedingungen, yfinance-Rückgabeformen, Regressionstest Short-pending) |
+| `test_runde2.py` | Tests mit synthetischen Daten (24 Fälle, darunter Abbruchbedingungen, yfinance-Rückgabeformen, Regressionstest Short-pending) |
 
 ## Modi
 
@@ -98,6 +98,36 @@ Zur Prüfung vor dem ersten konfirmatorischen Lauf (Nr. 10 seit Version 1.1.0):
 - Test `test_provenance_records_prices_hash`: Der in `provenance` gespeicherte Hash entspricht exakt der verwendeten Kursdatei.
   (Der Hash wurde schon in 1.1.0 gespeichert; die Zeile ist jetzt zur besseren Lesbarkeit getrennt.)
 - Tests laufen mit `python3 test_runde2.py` oder `pytest`; `unittest discover` findet sie nicht (einfache Testfunktionen).
+
+## Änderungen in Version 1.1.2 (nach Review vom 27.11.2026)
+
+- **noData-Zählung** (§6 „gezählt und ausgewiesen“): `diagnostics` zählt noData-Empfehlungen jetzt über alle Tage mit Snapshot,
+  unabhängig vom Tagesstatus, getrennt nach Empfehlungen (`recs_nodata_long_alle_tage`, `…_by_strategy`) und ganz ausgefallenen
+  Einheiten (seit 1.1.4: `units_without_evaluable_long_rec_by_strategy` / `…_short_…`); zusätzlich Short. Test `test_nodata_counted_on_excluded_days`.
+- **Short-Vorzeichen geprüft, nicht geändert:** `r7`/`r30` aus `tr:eval` sind bereits richtungsgerecht
+  (`tr_layer.py` @ `b1728e8`, Z. 335: `r = d * raw * 100`). Der Überschuss `r − d·br` ergibt daher für Short
+  `−raw + br`, wie §5 Nr. 1 verlangt. Die Alternative `d·(r − br)` würde das Vorzeichen doppelt drehen (`raw + br`).
+  Kommentar im Code und Test `test_short_excess_sign` ergänzt.
+
+## Änderungen in Version 1.1.3 (nach Review vom 28.11.2026)
+
+Nur Diagnose; Auswertungslogik, Stichprobendefinition und Ergebnisse unverändert (explorativer Kontrolllauf auf Runde 1:
+identische Werte für T und p wie 1.1.2).
+
+- **Tage ohne Basistabelle:** Einheiten werden jetzt auch an Tagen mit Snapshot, aber Regime ohne Basistabelle erfasst
+  (ohne Renditen und Beta, nur Bewertungsstatus). Der Tag bleibt ausgeschlossen; noData-Empfehlungen werden mitgezählt.
+  Test `test_nodata_counted_when_regime_has_no_table`.
+- **Ausgefallene Einheiten statusunabhängig:** `units_without_evaluable_rec_by_strategy` (seit 1.1.4 getrennt nach Long und Short benannt) zählt über alle Tage mit Snapshot
+  jede Einheit, die ausschließlich noData hat (kein `ok`, kein `pending`), unabhängig vom Tagesstatus.
+  Tests `test_failed_unit_counted_on_pending_day`, `test_partial_unit_not_counted_as_failed`.
+- Die Trennung von `pending`, `noData` und fehlendem Benchmark-Kurs bleibt unverändert.
+
+## Änderung in Version 1.1.4 (nach Review vom 28.11.2026)
+
+- Ausgefallene Einheiten (ausschließlich noData, kein `ok`, kein `pending`) werden getrennt nach Richtung ausgewiesen:
+  `units_without_evaluable_long_rec_by_strategy` (bisher `units_without_evaluable_rec_by_strategy`, nur Long) und neu
+  `units_without_evaluable_short_rec_by_strategy`. Für die Auswertbarkeit zählt weiterhin nur Long (§5a Nr. 6);
+  die Short-Zahl ist rein beschreibend, passend zur deskriptiven Short-Auswertung (§4). Tests erweitert.
 
 ## Strukturbefund aus dem Blindlauf (ohne Renditen)
 
